@@ -16,6 +16,41 @@ PATTERNS[marker]=$(echo 'QmFrYVNV' | base64 -d | base64)
 PATTERNS[finasu_marker]=$(echo 'S1NVX1ZFUlNJT05fQlJBTkNI' | base64 -d | base64)
 BRAND="LiAn03"
 
+# ============================================================
+# 本地补丁区（每次 Sync fork 后需要重新贴一次）
+# ============================================================
+
+# 补丁 1：修复 6.6.118 内核 avc_has_perm 签名不兼容
+# 内核 security/selinux/include/avc.h 里是 5 参数新签名（无 selinux_state），
+# 而 KernelSU 的兼容宏多传了 &selinux_state，导致
+#   perm.c: error: too many arguments to function call, expected 5, have 6
+fix_avc_perm_compat() {
+  local util="$KSU_DIR/kernel/include/util.h"
+  [ -f "$util" ] || return 0
+  if grep -q 'avc_has_perm(&selinux_state, __VA_ARGS__)' "$util" 2>/dev/null; then
+    sed -i 's|avc_has_perm(&selinux_state, __VA_ARGS__)|avc_has_perm(__VA_ARGS__)|' "$util"
+    echo "[post_setup] 已修正 avc_has_perm 兼容宏（移除 selinux_state 参数）"
+  else
+    echo "[post_setup] avc_has_perm 兼容宏无需修正"
+  fi
+  return 0
+}
+
+# 补丁 2：显式启用 SUSFS PRIORITY_UID_FILTER（Kconfig 默认 y，这里锁定）
+fix_priority_uid_filter() {
+  [ -n "${DEFCONFIG:-}" ] && [ -f "${DEFCONFIG}" ] || return 0
+  if grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=' "$DEFCONFIG" 2>/dev/null; then
+    echo "[post_setup] PRIORITY_UID_FILTER 已存在"
+  else
+    echo 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y' >> "$DEFCONFIG"
+    echo "[post_setup] 已追加 PRIORITY_UID_FILTER=y"
+  fi
+  return 0
+}
+
+fix_avc_perm_compat
+fix_priority_uid_filter
+
 apply_bakasu() {
   local kbuild="$KSU_DIR/kernel/Kbuild"
   if [ -f "$kbuild" ]; then
@@ -33,6 +68,10 @@ apply_sukisu() {
   if [ -n "$kbuild" ]; then
     local pat=$(echo "${PATTERNS[sukisu_branch]}" | base64 -d)
     sed -i "s/${pat}/@${BRAND}/" "$kbuild"
+    # 新版 Kbuild 可能不再包含 $(call git_branch)，会把分支名直接烘进版本串，
+    # 例如 v3.0.0-r1-xxxx@builtin；这里做一次字面量兜底替换。
+    sed -i "s|@builtin|@${BRAND}|g" "$kbuild" 2>/dev/null || true
+    sed -i "s|@HEAD|@${BRAND}|g" "$kbuild" 2>/dev/null || true
     local rel="${kbuild#${KSU_DIR}/}"
     git -C "$KSU_DIR" update-index --skip-worktree "$rel"
   fi
